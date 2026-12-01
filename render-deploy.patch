@@ -1,0 +1,907 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..b8dcd04
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,5 @@
++**/node_modules/
++**/.env
++**/.npm-cache/
++frontend/dist/
++*.log
+diff --git a/README.md b/README.md
+index de5140e..1ab4050 100644
+--- a/README.md
++++ b/README.md
+@@ -27,7 +27,9 @@ Create `backend/.env` with:
+ ```env
+ MONGO_URI=your_mongodb_connection_string
+ JWT_SECRET=your_long_random_secret
++# Either key name is accepted by the backend
+ GOOGLE_GENAI_API_KEY=your_gemini_api_key
++# GEMINI_API_KEY=your_gemini_api_key
+ ```
+ 
+ Security note: **Do not commit** `.env` to GitHub. If you ever shared keys publicly, **rotate them immediately**.
+@@ -62,6 +64,15 @@ npm run dev
+ ```
+ App starts at `http://localhost:5173`.
+ 
++## Deploy on Render
++
++The root `render.yaml` configures one Render web service to build the frontend and serve it from the Express backend. Push this project to a GitHub repository, then create a Blueprint in Render and connect that repository. During setup, provide:
++
++- `MONGO_URI`: a MongoDB Atlas connection string reachable from Render
++- `GEMINI_API_KEY`: your key from Google AI Studio
++
++Render generates `JWT_SECRET` for the service. After deployment, the Render dashboard provides the public `onrender.com` URL.
++
+ ## API overview
+ Base URL: `http://localhost:3000`
+ 
+diff --git a/backend/package.json b/backend/package.json
+index 13af6a2..fad2a7e 100644
+--- a/backend/package.json
++++ b/backend/package.json
+@@ -5,7 +5,8 @@
+   "main": "index.js",
+   "scripts": {
+     "test": "echo \"Error: no test specified\" && exit 1",
+-    "dev": "npx nodemon server.js"
++    "dev": "npx nodemon server.js",
++    "start": "node server.js"
+   },
+   "keywords": [],
+   "author": "",
+diff --git a/backend/server.js b/backend/server.js
+index 9c37a7b..fbde817 100644
+--- a/backend/server.js
++++ b/backend/server.js
+@@ -2,9 +2,19 @@ require("dotenv").config()
+ const app = require("./src/app")
+ const connectToDB = require("./src/config/database")
+ 
+-connectToDB()
++const port = process.env.PORT || 3000
+ 
++async function startServer() {
++    if (!process.env.MONGO_URI) throw new Error("MONGO_URI is required")
++    if (!process.env.JWT_SECRET) throw new Error("JWT_SECRET is required")
+ 
+-app.listen(3000, () => {
+-    console.log("Server is running on port 3000")
+-})
+\ No newline at end of file
++    await connectToDB()
++    app.listen(port, "0.0.0.0", () => {
++        console.log(`Server is running on port ${port}`)
++    })
++}
++
++startServer().catch(error => {
++    console.error("Backend startup failed:", error.message)
++    process.exit(1)
++})
+diff --git a/backend/src/app.js b/backend/src/app.js
+index 2341365..c785718 100644
+--- a/backend/src/app.js
++++ b/backend/src/app.js
+@@ -1,16 +1,21 @@
+ const express = require("express")
+ const cookieParser = require("cookie-parser")
+ const cors = require("cors")
++const path = require("path")
+ 
+ const app = express()
+ 
+ app.use(express.json())
+ app.use(cookieParser())
+ app.use(cors({
+-    origin: "http://localhost:5173",
++    origin: [ process.env.FRONTEND_URL, "http://localhost:5173", "http://127.0.0.1:5173" ].filter(Boolean),
+     credentials: true
+ }))
+ 
++app.get("/api/health", (_req, res) => {
++    res.status(200).json({ status: "ok" })
++})
++
+ /* require all the routes here */
+ const authRouter = require("./routes/auth.routes")
+ const interviewRouter = require("./routes/interview.routes")
+@@ -22,4 +27,15 @@ app.use("/api/interview", interviewRouter)
+ 
+ 
+ 
+-module.exports = app
+\ No newline at end of file
++if (process.env.NODE_ENV === "production") {
++    const frontendBuild = path.resolve(__dirname, "../../frontend/dist")
++    app.use(express.static(frontendBuild))
++    app.use((req, res, next) => {
++        if (req.method !== "GET" || req.path.startsWith("/api/")) {
++            return next()
++        }
++        res.sendFile(path.join(frontendBuild, "index.html"))
++    })
++}
++
++module.exports = app
+diff --git a/backend/src/config/database.js b/backend/src/config/database.js
+index 33165a0..a4a9800 100644
+--- a/backend/src/config/database.js
++++ b/backend/src/config/database.js
+@@ -11,7 +11,8 @@ async function connectToDB() {
+     }
+     catch (err) {
+         console.log(err)
++        throw err
+     }
+ }
+ 
+-module.exports = connectToDB
+\ No newline at end of file
++module.exports = connectToDB
+diff --git a/backend/src/controllers/auth.controller.js b/backend/src/controllers/auth.controller.js
+index 9f58ba8..7668223 100644
+--- a/backend/src/controllers/auth.controller.js
++++ b/backend/src/controllers/auth.controller.js
+@@ -42,7 +42,12 @@ async function registerUserController(req, res) {
+         { expiresIn: "1d" }
+     )
+ 
+-    res.cookie("token", token)
++    res.cookie("token", token, {
++        httpOnly: true,
++        sameSite: "lax",
++        secure: process.env.NODE_ENV === "production",
++        maxAge: 24 * 60 * 60 * 1000
++    })
+ 
+ 
+     res.status(201).json({
+@@ -88,7 +93,12 @@ async function loginUserController(req, res) {
+         { expiresIn: "1d" }
+     )
+ 
+-    res.cookie("token", token)
++    res.cookie("token", token, {
++        httpOnly: true,
++        sameSite: "lax",
++        secure: process.env.NODE_ENV === "production",
++        maxAge: 24 * 60 * 60 * 1000
++    })
+     res.status(200).json({
+         message: "User loggedIn successfully.",
+         user: {
+@@ -112,7 +122,11 @@ async function logoutUserController(req, res) {
+         await tokenBlacklistModel.create({ token })
+     }
+ 
+-    res.clearCookie("token")
++    res.clearCookie("token", {
++        httpOnly: true,
++        sameSite: "lax",
++        secure: process.env.NODE_ENV === "production"
++    })
+ 
+     res.status(200).json({
+         message: "User logged out successfully"
+@@ -148,4 +162,4 @@ module.exports = {
+     loginUserController,
+     logoutUserController,
+     getMeController
+-}
+\ No newline at end of file
++}
+diff --git a/backend/src/controllers/interview.controller.js b/backend/src/controllers/interview.controller.js
+index 86ebff2..6f2928c 100644
+--- a/backend/src/controllers/interview.controller.js
++++ b/backend/src/controllers/interview.controller.js
+@@ -1,4 +1,4 @@
+-const pdfParse = require("pdf-parse")
++const { PDFParse } = require("pdf-parse")
+ const mammoth = require("mammoth")
+ const { generateInterviewReport, generateResumePdf } = require("../services/ai.service")
+ const interviewReportModel = require("../models/interviewReport.model")
+@@ -54,8 +54,13 @@ async function generateInterViewReportController(req, res) {
+ 
+         try {
+             if (isPdf) {
+-                const parsed = await pdfParse(req.file.buffer)
+-                resumeText = parsed.text || ""
++                const parser = new PDFParse({ data: req.file.buffer })
++                try {
++                    const parsed = await parser.getText()
++                    resumeText = parsed.text || ""
++                } finally {
++                    await parser.destroy()
++                }
+             } else if (isDocx) {
+                 const result = await mammoth.extractRawText({ buffer: req.file.buffer })
+                 resumeText = result.value || ""
+@@ -89,6 +94,13 @@ async function generateInterViewReportController(req, res) {
+         })
+     }
+ 
++    const hasGeminiApiKey = Boolean(process.env.GOOGLE_GENAI_API_KEY || process.env.GEMINI_API_KEY)
++    if (!hasGeminiApiKey && !resumeText.trim() && !resolvedSelfDescription) {
++        return res.status(422).json({
++            message: "This scanned or image-only PDF has no extractable text. Upload a text-based PDF/DOCX or add a self-description."
++        })
++    }
++
+     let interViewReportByAi
+     try {
+         interViewReportByAi = await generateInterviewReport({
+@@ -100,7 +112,7 @@ async function generateInterViewReportController(req, res) {
+         })
+     } catch (err) {
+         return res.status(502).json({
+-            message: "AI service failed to generate interview report. Please try again.",
++            message: "Interview report generation failed. Please check the uploaded resume and try again.",
+         })
+     }
+ 
+@@ -192,4 +204,4 @@ async function generateResumePdfController(req, res) {
+     res.send(pdfBuffer)
+ }
+ 
+-module.exports = { generateInterViewReportController, getInterviewReportByIdController, getAllInterviewReportsController, generateResumePdfController }
+\ No newline at end of file
++module.exports = { generateInterViewReportController, getInterviewReportByIdController, getAllInterviewReportsController, generateResumePdfController }
+diff --git a/backend/src/models/interviewReport.model.js b/backend/src/models/interviewReport.model.js
+index 71b8834..0d6a70e 100644
+--- a/backend/src/models/interviewReport.model.js
++++ b/backend/src/models/interviewReport.model.js
+@@ -80,6 +80,11 @@ const interviewReportSchema = new mongoose.Schema({
+         min: 0,
+         max: 100,
+     },
++    generationMode: {
++        type: String,
++        enum: [ "ai", "local" ],
++        default: "ai"
++    },
+     technicalQuestions: [ technicalQuestionSchema ],
+     behavioralQuestions: [ behavioralQuestionSchema ],
+     skillGaps: [ skillGapSchema ],
+@@ -99,4 +104,4 @@ const interviewReportSchema = new mongoose.Schema({
+ 
+ const interviewReportModel = mongoose.model("InterviewReport", interviewReportSchema);
+ 
+-module.exports = interviewReportModel;  
+\ No newline at end of file
++module.exports = interviewReportModel;  
+diff --git a/backend/src/services/ai.service.js b/backend/src/services/ai.service.js
+index eefdac7..b1a970d 100644
+--- a/backend/src/services/ai.service.js
++++ b/backend/src/services/ai.service.js
+@@ -2,10 +2,21 @@ const { GoogleGenAI } = require("@google/genai")
+ const { z } = require("zod")
+ const { zodToJsonSchema } = require("zod-to-json-schema")
+ const puppeteer = require("puppeteer")
++const { generateLocalInterviewReport, findSkills } = require("./local-report.service")
+ 
+-const ai = new GoogleGenAI({
+-    apiKey: process.env.GOOGLE_GENAI_API_KEY
+-})
++// Keep auth routes usable without configuring Gemini. Create the client only
++// when an AI feature is actually requested.
++function getGeminiApiKey() {
++    return process.env.GOOGLE_GENAI_API_KEY || process.env.GEMINI_API_KEY
++}
++
++function getAI() {
++    const apiKey = getGeminiApiKey()
++    if (!apiKey) {
++        throw new Error("GOOGLE_GENAI_API_KEY is not configured")
++    }
++    return new GoogleGenAI({ apiKey })
++}
+ 
+ 
+ const interviewReportSchema = z.object({
+@@ -33,6 +44,9 @@ const interviewReportSchema = z.object({
+ })
+ 
+ async function generateInterviewReport({ title, resume, selfDescription, jobDescription, resumeFile }) {
++    if (!getGeminiApiKey()) {
++        return generateLocalInterviewReport({ title, resume, selfDescription, jobDescription })
++    }
+ 
+     const prompt = `Generate an interview report for a candidate with the following details:
+ Job Title: ${title}
+@@ -60,7 +74,7 @@ If a resume file is attached, use it as the source of truth even if resume text
+         ]
+         : prompt
+ 
+-    const response = await ai.models.generateContent({
++    const response = await getAI().models.generateContent({
+         model: "gemini-3-flash-preview",
+         contents,
+         config: {
+@@ -69,7 +83,7 @@ If a resume file is attached, use it as the source of truth even if resume text
+         }
+     })
+ 
+-    return JSON.parse(response.text)
++    return { ...JSON.parse(response.text), generationMode: "ai" }
+ 
+ 
+ }
+@@ -77,25 +91,42 @@ If a resume file is attached, use it as the source of truth even if resume text
+ 
+ 
+ async function generatePdfFromHtml(htmlContent) {
+-    const browser = await puppeteer.launch()
+-    const page = await browser.newPage();
+-    await page.setContent(htmlContent, { waitUntil: "networkidle0" })
+-
+-    const pdfBuffer = await page.pdf({
+-        format: "A4", margin: {
+-            top: "20mm",
+-            bottom: "20mm",
+-            left: "15mm",
+-            right: "15mm"
+-        }
+-    })
++    const browser = await puppeteer.launch({ args: [ "--no-sandbox" ] })
++    try {
++        const page = await browser.newPage()
++        await page.setContent(htmlContent, { waitUntil: "networkidle0" })
++        return await page.pdf({
++            format: "A4",
++            printBackground: true,
++            margin: { top: "18mm", bottom: "18mm", left: "16mm", right: "16mm" }
++        })
++    } finally {
++        await browser.close()
++    }
++}
+ 
+-    await browser.close()
++function escapeHtml(value = "") {
++    return value.replace(/[&<>"']/g, character => ({
++        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
++    })[ character ])
++}
+ 
+-    return pdfBuffer
++function buildLocalResumeHtml({ resume, selfDescription, jobDescription }) {
++    const profileText = [ resume, selfDescription ].filter(Boolean).join("\n\n")
++    const role = (jobDescription || "Target Role").split(/\r?\n/).find(Boolean)?.trim() || "Target Role"
++    const profileLines = profileText.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
++    const skills = findSkills(profileText)
++    const skillLine = skills.length ? skills.join(" • ") : "Add your relevant technical and professional skills"
++    const experience = profileLines.map(line => `<p>${escapeHtml(line)}</p>`).join("\n")
++    return `<!doctype html><html><head><meta charset="utf-8"><style>
++        body{font:11pt Arial,sans-serif;color:#1e293b;line-height:1.5}h1{font-size:23pt;margin:0;color:#102a43}h2{font-size:12pt;color:#e11d62;border-bottom:1px solid #cbd5e1;padding-bottom:4px;margin:20px 0 8px}p{margin:5px 0;white-space:pre-wrap}.role{color:#475569;margin:4px 0 18px}.skills{color:#334155}
++    </style></head><body><h1>Resume</h1><div class="role">Target role: ${escapeHtml(role)}</div><h2>Professional Profile</h2><div>${experience || "<p>Add your profile details to create a resume.</p>"}</div><h2>Skills</h2><p class="skills">${escapeHtml(skillLine)}</p></body></html>`
+ }
+ 
+ async function generateResumePdf({ resume, selfDescription, jobDescription }) {
++    if (!getGeminiApiKey()) {
++        return generatePdfFromHtml(buildLocalResumeHtml({ resume, selfDescription, jobDescription }))
++    }
+ 
+     const resumePdfSchema = z.object({
+         html: z.string().describe("The HTML content of the resume which can be converted to PDF using any library like puppeteer")
+@@ -114,7 +145,7 @@ async function generateResumePdf({ resume, selfDescription, jobDescription }) {
+                         The resume should not be so lengthy, it should ideally be 1-2 pages long when converted to PDF. Focus on quality rather than quantity and make sure to include all the relevant information that can increase the candidate's chances of getting an interview call for the given job description.
+                     `
+ 
+-    const response = await ai.models.generateContent({
++    const response = await getAI().models.generateContent({
+         model: "gemini-3-flash-preview",
+         contents: prompt,
+         config: {
+@@ -132,4 +163,4 @@ async function generateResumePdf({ resume, selfDescription, jobDescription }) {
+ 
+ }
+ 
+-module.exports = { generateInterviewReport, generateResumePdf }
+\ No newline at end of file
++module.exports = { generateInterviewReport, generateResumePdf }
+diff --git a/backend/src/services/local-report.service.js b/backend/src/services/local-report.service.js
+new file mode 100644
+index 0000000..5687ce5
+--- /dev/null
++++ b/backend/src/services/local-report.service.js
+@@ -0,0 +1,79 @@
++const SKILLS = [
++    "JavaScript", "TypeScript", "React", "Angular", "Vue", "Node.js", "Express",
++    "Python", "Django", "FastAPI", "Java", "Spring Boot", "C#", ".NET", "Go",
++    "REST APIs", "GraphQL", "SQL", "PostgreSQL", "MySQL", "MongoDB", "Redis",
++    "AWS", "Azure", "Google Cloud", "Docker", "Kubernetes", "CI/CD", "Git",
++    "HTML", "CSS", "Sass", "Jest", "Playwright", "Testing", "System Design",
++    "Microservices", "API Integration", "Artificial Intelligence", "Generative AI",
++    "Large Language Models", "LLMs", "AI Agents", "Machine Learning", "Data Structures"
++]
++
++function findSkills(text = "") {
++    const normalized = text.toLowerCase()
++    return SKILLS.filter(skill => {
++        const escaped = skill.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
++        return new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, "i").test(normalized)
++    })
++}
++
++function generateLocalInterviewReport({ title, resume, selfDescription, jobDescription }) {
++    const candidateProfile = [ resume, selfDescription ].filter(Boolean).join("\n")
++    const requiredSkills = findSkills(jobDescription)
++    const candidateSkills = findSkills(candidateProfile)
++    const matchedSkills = requiredSkills.filter(skill => candidateSkills.includes(skill))
++    const missingSkills = requiredSkills.filter(skill => !candidateSkills.includes(skill))
++    const matchScore = requiredSkills.length
++        ? Math.round((matchedSkills.length / requiredSkills.length) * 100)
++        : (candidateProfile.trim() ? 65 : 50)
++
++    const focusSkills = (requiredSkills.length ? requiredSkills : [ "the role's core requirements" ]).slice(0, 5)
++    const technicalQuestions = focusSkills.map(skill => ({
++        question: `How would you apply ${skill} to a real requirement in this ${title} role?`,
++        intention: `Check your practical understanding of ${skill} and how you connect it to the job requirements.`,
++        answer: `Choose a real project or exercise. Explain the requirement, your approach with ${skill}, the trade-offs you considered, and the result. If you have not used it yet, describe a small practical plan and be clear about your experience level.`
++    }))
++    const extraPrompts = [
++            [ "How do you investigate a bug that only appears in production?", "Assess debugging, observability, and incident response.", "Describe how you reproduce the issue, inspect logs and metrics, isolate a cause, make a safe fix, and add a regression check." ],
++            [ "How do you test a change that touches several parts of an application?", "Assess test strategy and risk awareness.", "Explain what you would cover with unit, integration, and end-to-end tests, and how you would protect existing behavior." ],
++            [ "How would you review an unfamiliar codebase before making a change?", "Assess code-reading and collaboration habits.", "Walk through how you trace the feature, identify its dependencies, run the project, and discuss risks before editing." ],
++            [ "How do you decide between a quick fix and a broader refactor?", "Assess engineering judgment and maintainability.", "Explain the user impact, risk, time constraints, and how you would stage a safe improvement." ],
++            [ "How would you explain a technical trade-off to a non-technical teammate?", "Assess communication and product thinking.", "Use a concrete example, state the options in plain language, describe user impact, and make a recommendation." ]
++    ]
++    while (technicalQuestions.length < 5) {
++        const [ question, intention, answer ] = extraPrompts[technicalQuestions.length - focusSkills.length]
++        technicalQuestions.push({ question, intention, answer })
++    }
++
++    const behavioralQuestions = [
++        [ "Tell me about a time you had to learn a new tool or technology quickly.", "Understand adaptability and learning approach.", "Use STAR: set the context, explain what you learned and how, then share the result. Choose a real example and be specific about your contribution." ],
++        [ "Describe a difficult problem you solved with limited information.", "Assess structured problem-solving and ownership.", "Explain what was unclear, how you gathered evidence, the options you considered, and what changed after your solution." ],
++        [ "Tell me about a time you received feedback that changed your approach.", "Assess coachability and reflection.", "Describe the feedback, how you responded, what you changed, and what you would do differently now." ],
++        [ "How have you handled a disagreement about a technical decision?", "Assess collaboration and respectful communication.", "Share the competing needs, how you compared evidence and trade-offs, and how the team reached a decision." ],
++        [ "Describe a project where you had to balance quality with a deadline.", "Assess prioritization and delivery judgment.", "Explain how you identified must-haves, communicated risks, protected critical quality checks, and followed up on deferred work." ]
++    ].map(([ question, intention, answer ]) => ({ question, intention, answer }))
++
++    const skillGaps = missingSkills.slice(0, 10).map((skill, index) => ({
++        skill,
++        severity: index < 3 ? "high" : index < 7 ? "medium" : "low"
++    }))
++
++    const preparationPlan = [
++        { day: 1, focus: "Map your experience to the role", tasks: [ `Review the job description for ${focusSkills.slice(0, 3).join(", ")}.`, "Write down one truthful example from your experience for each requirement." ] },
++        { day: 2, focus: "Review technical fundamentals", tasks: [ `Revise the core concepts behind ${focusSkills.slice(0, 3).join(", ")}.`, "Explain one design choice and one trade-off out loud." ] },
++        { day: 3, focus: "Practice problem solving", tasks: [ "Work through a role-relevant coding or system-design exercise.", "Talk through assumptions, edge cases, testing, and complexity." ] },
++        { day: 4, focus: "Prepare behavioral examples", tasks: [ "Draft concise STAR notes for teamwork, feedback, learning, and a challenge.", "Keep each example factual and clear about your own contribution." ] },
++        { day: 5, focus: "Run a mock interview", tasks: [ "Answer the technical and behavioral questions in this report aloud.", "Review any gaps and prepare thoughtful questions for the interviewer." ] }
++    ]
++
++    return {
++        title,
++        generationMode: "local",
++        matchScore,
++        technicalQuestions,
++        behavioralQuestions,
++        skillGaps,
++        preparationPlan
++    }
++}
++
++module.exports = { generateLocalInterviewReport, findSkills }
+diff --git a/frontend/src/features/auth/hooks/useAuth.js b/frontend/src/features/auth/hooks/useAuth.js
+index e6a7b9b..cc00d95 100644
+--- a/frontend/src/features/auth/hooks/useAuth.js
++++ b/frontend/src/features/auth/hooks/useAuth.js
+@@ -15,8 +15,7 @@ export const useAuth = () => {
+         try {
+             const data = await login({ email, password })
+             setUser(data.user)
+-        } catch (err) {
+-
++            return data
+         } finally {
+             setLoading(false)
+         }
+@@ -27,8 +26,7 @@ export const useAuth = () => {
+         try {
+             const data = await register({ username, email, password })
+             setUser(data.user)
+-        } catch (err) {
+-
++            return data
+         } finally {
+             setLoading(false)
+         }
+@@ -63,4 +61,4 @@ export const useAuth = () => {
+     }, [])
+ 
+     return { user, loading, handleRegister, handleLogin, handleLogout }
+-}
+\ No newline at end of file
++}
+diff --git a/frontend/src/features/auth/pages/Login.jsx b/frontend/src/features/auth/pages/Login.jsx
+index a62a287..80b157d 100644
+--- a/frontend/src/features/auth/pages/Login.jsx
++++ b/frontend/src/features/auth/pages/Login.jsx
+@@ -10,11 +10,17 @@ const Login = () => {
+ 
+     const [ email, setEmail ] = useState("")
+     const [ password, setPassword ] = useState("")
++    const [ error, setError ] = useState("")
+ 
+     const handleSubmit = async (e) => {
+         e.preventDefault()
+-        await handleLogin({email,password})
+-        navigate('/')
++        setError("")
++        try {
++            await handleLogin({email,password})
++            navigate('/')
++        } catch (err) {
++            setError(err.message)
++        }
+     }
+ 
+     if(loading){
+@@ -27,6 +33,7 @@ const Login = () => {
+             <div className="form-container">
+                 <h1>Login</h1>
+                 <form onSubmit={handleSubmit}>
++                    {error && <p role="alert">{error}</p>}
+                     <div className="input-group">
+                         <label htmlFor="email">Email</label>
+                         <input
+@@ -47,4 +54,4 @@ const Login = () => {
+     )
+ }
+ 
+-export default Login
+\ No newline at end of file
++export default Login
+diff --git a/frontend/src/features/auth/pages/Register.jsx b/frontend/src/features/auth/pages/Register.jsx
+index c35e750..f78f6c5 100644
+--- a/frontend/src/features/auth/pages/Register.jsx
++++ b/frontend/src/features/auth/pages/Register.jsx
+@@ -8,13 +8,19 @@ const Register = () => {
+     const [ username, setUsername ] = useState("")
+     const [ email, setEmail ] = useState("")
+     const [ password, setPassword ] = useState("")
++    const [ error, setError ] = useState("")
+ 
+     const {loading,handleRegister} = useAuth()
+     
+     const handleSubmit = async (e) => {
+         e.preventDefault()
+-        await handleRegister({username,email,password})
+-        navigate("/")
++        setError("")
++        try {
++            await handleRegister({username,email,password})
++            navigate("/")
++        } catch (err) {
++            setError(err.message)
++        }
+     }
+ 
+     if(loading){
+@@ -27,6 +33,7 @@ const Register = () => {
+                 <h1>Register</h1>
+ 
+                 <form onSubmit={handleSubmit}>
++                    {error && <p role="alert">{error}</p>}
+ 
+                     <div className="input-group">
+                         <label htmlFor="username">Username</label>
+@@ -57,4 +64,4 @@ const Register = () => {
+     )
+ }
+ 
+-export default Register
+\ No newline at end of file
++export default Register
+diff --git a/frontend/src/features/auth/services/auth.api.js b/frontend/src/features/auth/services/auth.api.js
+index 25ed7ef..0a0311b 100644
+--- a/frontend/src/features/auth/services/auth.api.js
++++ b/frontend/src/features/auth/services/auth.api.js
+@@ -2,7 +2,11 @@ import axios from "axios"
+ 
+ 
+ const api = axios.create({
+-    baseURL: "http://localhost:3000",
++    // Keep the API hostname aligned with the page hostname so the auth cookie
++    // works whether the app is opened on localhost or 127.0.0.1.
++    baseURL: import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD
++        ? ""
++        : `${window.location.protocol}//${window.location.hostname}:3000`),
+     withCredentials: true
+ })
+ 
+@@ -16,9 +20,7 @@ export async function register({ username, email, password }) {
+         return response.data
+ 
+     } catch (err) {
+-
+-        console.log(err)
+-
++        throw new Error(err.response?.data?.message || err.message || "Registration failed")
+     }
+ 
+ }
+@@ -34,7 +36,7 @@ export async function login({ email, password }) {
+         return response.data
+ 
+     } catch (err) {
+-        console.log(err)
++        throw new Error(err.response?.data?.message || err.message || "Login failed")
+     }
+ 
+ }
+@@ -63,4 +65,4 @@ export async function getMe() {
+         console.log(err)
+     }
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/frontend/src/features/interview/hooks/useInterview.js b/frontend/src/features/interview/hooks/useInterview.js
+index 76bad4b..25eeb44 100644
+--- a/frontend/src/features/interview/hooks/useInterview.js
++++ b/frontend/src/features/interview/hooks/useInterview.js
+@@ -24,7 +24,7 @@ export const useInterview = () => {
+                 setReport(response.interviewReport)
+             }
+         } catch (error) {
+-            console.log(error)
++            throw new Error(error.response?.data?.message || error.message || "Could not generate the interview report.")
+         } finally {
+             setLoading(false)
+         }
+@@ -94,4 +94,4 @@ export const useInterview = () => {
+ 
+     return { loading, report, reports, generateReport, getReportById, getReports, getResumePdf }
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/frontend/src/features/interview/pages/Home.jsx b/frontend/src/features/interview/pages/Home.jsx
+index f183a62..e356ea2 100644
+--- a/frontend/src/features/interview/pages/Home.jsx
++++ b/frontend/src/features/interview/pages/Home.jsx
+@@ -1,4 +1,4 @@
+-import React, { useState, useRef } from 'react'
++import React, { useState } from 'react'
+ import "../style/home.scss"
+ import { useInterview } from '../hooks/useInterview.js'
+ import { useNavigate } from 'react-router'
+@@ -8,12 +8,14 @@ const Home = () => {
+     const { loading, generateReport,reports } = useInterview()
+     const [ jobDescription, setJobDescription ] = useState("")
+     const [ selfDescription, setSelfDescription ] = useState("")
+-    const resumeInputRef = useRef()
++    const [ selectedResumeFile, setSelectedResumeFile ] = useState(null)
++    const [ selectedFileName, setSelectedFileName ] = useState("")
++    const [ uploadError, setUploadError ] = useState("")
+ 
+     const navigate = useNavigate()
+ 
+     const handleGenerateReport = async () => {
+-        const resumeFile = resumeInputRef.current.files[ 0 ]
++        const resumeFile = selectedResumeFile
+         if (!jobDescription.trim()) {
+             window.alert("Please paste the job description first.")
+             return
+@@ -22,20 +24,17 @@ const Home = () => {
+             window.alert("Please upload a resume (PDF/DOCX) or fill in the self description.")
+             return
+         }
+-        const data = await generateReport({ jobDescription, selfDescription, resumeFile })
+-        if (data?._id) {
+-            navigate(`/interview/${data._id}`)
++        setUploadError("")
++        try {
++            const data = await generateReport({ jobDescription, selfDescription, resumeFile })
++            if (data?._id) {
++                navigate(`/interview/${data._id}`)
++            }
++        } catch (error) {
++            setUploadError(error.message)
+         }
+     }
+ 
+-    if (loading) {
+-        return (
+-            <main className='loading-screen'>
+-                <h1>Loading your interview plan...</h1>
+-            </main>
+-        )
+-    }
+-
+     return (
+         <div className='home-page'>
+ 
+@@ -91,7 +90,26 @@ const Home = () => {
+                                 </span>
+                                 <p className='dropzone__title'>Click to upload or drag &amp; drop</p>
+                                 <p className='dropzone__subtitle'>PDF or DOCX (Max 5MB)</p>
+-                                <input ref={resumeInputRef} hidden type='file' id='resume' name='resume' accept='.pdf,.docx' />
++                                <input
++                                    hidden
++                                    type='file'
++                                    id='resume'
++                                    name='resume'
++                                    accept='.pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document'
++                                    onChange={(event) => {
++                                        const file = event.target.files?.[0]
++                                        setSelectedResumeFile(file || null)
++                                        setSelectedFileName(file?.name || "")
++                                        setUploadError("")
++                                        if (file && file.size > 5 * 1024 * 1024) {
++                                            setUploadError("The selected file is over the 5 MB limit.")
++                                            event.target.value = ""
++                                            setSelectedResumeFile(null)
++                                            setSelectedFileName("")
++                                        }
++                                    }}
++                                />
++                                {selectedFileName && <p className='dropzone__subtitle'>Selected: {selectedFileName}</p>}
+                             </label>
+                         </div>
+ 
+@@ -123,11 +141,13 @@ const Home = () => {
+                 {/* Card Footer */}
+                 <div className='interview-card__footer'>
+                     <span className='footer-info'>AI-Powered Strategy Generation &bull; Approx 30s</span>
++                    {uploadError && <p className='upload-error' role='alert'>{uploadError}</p>}
+                     <button
+                         onClick={handleGenerateReport}
+-                        className='generate-btn'>
++                        className='generate-btn'
++                        disabled={loading}>
+                         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.4H22l-6.2 4.5 2.4 7.4L12 17l-6.2 4.3 2.4-7.4L2 9.4h7.6z" /></svg>
+-                        Generate My Interview Strategy
++                        {loading ? "Generating your strategy..." : "Generate My Interview Strategy"}
+                     </button>
+                 </div>
+             </div>
+@@ -158,4 +178,4 @@ const Home = () => {
+     )
+ }
+ 
+-export default Home
+\ No newline at end of file
++export default Home
+diff --git a/frontend/src/features/interview/pages/Interview.jsx b/frontend/src/features/interview/pages/Interview.jsx
+index 4d24acf..eba7182 100644
+--- a/frontend/src/features/interview/pages/Interview.jsx
++++ b/frontend/src/features/interview/pages/Interview.jsx
+@@ -85,6 +85,9 @@ const Interview = () => {
+ 
+     return (
+         <div className='interview-page'>
++            {report.generationMode === 'local' && (
++                <p className='generation-note' role='status'>Local result generated from your resume and job description.</p>
++            )}
+             <div className='interview-layout'>
+ 
+                 {/* ── Left Nav ── */}
+@@ -192,4 +195,4 @@ const Interview = () => {
+     )
+ }
+ 
+-export default Interview
+\ No newline at end of file
++export default Interview
+diff --git a/frontend/src/features/interview/services/interview.api.js b/frontend/src/features/interview/services/interview.api.js
+index bd88ead..beb4bba 100644
+--- a/frontend/src/features/interview/services/interview.api.js
++++ b/frontend/src/features/interview/services/interview.api.js
+@@ -1,7 +1,10 @@
+ import axios from "axios";
+ 
+ const api = axios.create({
+-    baseURL: "http://localhost:3000",
++    // Use the same hostname as the frontend so browsers include the auth cookie.
++    baseURL: import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD
++        ? ""
++        : `${window.location.protocol}//${window.location.hostname}:3000`),
+     withCredentials: true,
+ })
+ 
+@@ -23,11 +26,8 @@ export const generateInterviewReport = async ({ jobDescription, selfDescription,
+     }
+     formData.append("title", derivedTitle)
+ 
+-    const response = await api.post("/api/interview/", formData, {
+-        headers: {
+-            "Content-Type": "multipart/form-data"
+-        }
+-    })
++    // Let the browser/Axios add the multipart boundary for this FormData.
++    const response = await api.post("/api/interview/", formData)
+ 
+     return response.data
+ 
+@@ -63,4 +63,4 @@ export const generateResumePdf = async ({ interviewReportId }) => {
+     })
+ 
+     return response.data
+-}
+\ No newline at end of file
++}
+diff --git a/frontend/src/features/interview/style/home.scss b/frontend/src/features/interview/style/home.scss
+index e31ca67..91bc1c2 100644
+--- a/frontend/src/features/interview/style/home.scss
++++ b/frontend/src/features/interview/style/home.scss
+@@ -79,6 +79,12 @@ $font-stack:     system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Robot
+             font-size: 0.8rem;
+             color: $text-muted;
+         }
++
++        .upload-error {
++            margin: 0;
++            color: #ff8b8b;
++            font-size: 0.85rem;
++        }
+     }
+ }
+ 
+@@ -370,4 +376,4 @@ $font-stack:     system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Robot
+             color: $text-primary;
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/frontend/src/features/interview/style/interview.scss b/frontend/src/features/interview/style/interview.scss
+index c4882f3..2db6af8 100644
+--- a/frontend/src/features/interview/style/interview.scss
++++ b/frontend/src/features/interview/style/interview.scss
+@@ -31,6 +31,18 @@ $severity-low: #3fb950;
+     box-sizing: border-box;
+ }
+ 
++.generation-note {
++    width: 100%;
++    max-width: 1280px;
++    box-sizing: border-box;
++    margin: 0 auto -0.75rem;
++    padding: 0.75rem 1rem;
++    border: 1px solid #2d4a7a;
++    border-radius: 0.5rem;
++    background: #1b2a4a;
++    color: #b9d4ff;
++}
++
+ // ── 3-Column Layout ───────────────────────────────────────────────────────────
+ .interview-layout {
+     display: flex;
+@@ -476,4 +488,4 @@ $severity-low: #3fb950;
+         background-color: rgba($severity-low, 0.1);
+         border-color: rgba($severity-low, 0.25);
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/render.yaml b/render.yaml
+new file mode 100644
+index 0000000..2a984dc
+--- /dev/null
++++ b/render.yaml
+@@ -0,0 +1,17 @@
++services:
++  - type: web
++    name: resume-generator
++    runtime: node
++    plan: free
++    buildCommand: npm ci --prefix backend && npm ci --prefix frontend && npm run build --prefix frontend
++    startCommand: npm start --prefix backend
++    healthCheckPath: /api/health
++    envVars:
++      - key: NODE_ENV
++        value: production
++      - key: JWT_SECRET
++        generateValue: true
++      - key: MONGO_URI
++        sync: false
++      - key: GEMINI_API_KEY
++        sync: false
